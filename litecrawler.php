@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteCrawler
  * Description: Lightweight XML sitemap cache warmer for WordPress, including LiteSpeed Cache sites without server-side crawler access.
- * Version: 0.1.31
+ * Version: 0.1.32
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Neil Gowran
@@ -34,6 +34,7 @@ final class LiteCrawler {
     public static function init() {
         add_filter('cron_schedules', array(__CLASS__, 'schedules'));
         add_action(self::HOOK, array(__CLASS__, 'tick'));
+        add_action('admin_notices', array(__CLASS__, 'dependency_notice'));
         add_action('admin_menu', array(__CLASS__, 'menu'), 100);
         add_filter('plugin_action_links_' . plugin_basename(__FILE__), array(__CLASS__, 'plugin_action_links'));
         add_action('admin_head', array(__CLASS__, 'submenu_icon_css'));
@@ -55,6 +56,60 @@ final class LiteCrawler {
         add_action('litespeed_purged_frontpage', array(__CLASS__, 'after_frontpage_purge'));
 
         add_action('init', array(__CLASS__, 'maybe_schedule'));
+    }
+    /** Check runtime flags, not the proxy-facing Server HTTP header. */
+    private static function dependency_issue() {
+        if (!defined('LSCWP_V')) { return 'missing'; }
+        if (defined('LITESPEED_DISABLE_ALL') && LITESPEED_DISABLE_ALL) { return 'disabled'; }
+        if (defined('LITESPEED_ON') && !LITESPEED_ON) { return 'disabled'; }
+        if (defined('LITESPEED_ALLOWED') && !LITESPEED_ALLOWED) { return 'unsupported'; }
+        return '';
+    }
+    private static function dependency_message($issue) {
+        $messages = array(
+            'missing' => 'The LiteSpeed Cache plugin is not active. Install and activate LiteSpeed Cache.',
+            'disabled' => 'LiteSpeed Cache reports that caching is disabled. Enable page caching in LiteSpeed Cache.',
+            'unsupported' => 'LiteSpeed Cache reports that the caching environment is unavailable. Check your server or QUIC.cloud configuration.',
+        );
+        return isset($messages[$issue]) ? $messages[$issue] . ' Crawling is paused.' : '';
+    }
+    public static function dependency_notice() {
+        if (!current_user_can('manage_options')) { return; }
+        $issue = self::dependency_issue();
+        if (!$issue) { return; }
+        echo '<div class="notice notice-error"><p><strong>LiteCrawler:</strong> '.esc_html(self::dependency_message($issue)).' <a href="'.esc_url(admin_url('options-general.php?page=litecrawler')).'">Settings</a></p></div>';
+    }
+    /** Existing crawl responses provide evidence without extra HTTP requests. */
+    private static function cache_evidence() {
+        $log = (array) get_option(self::LOG, array());
+        $observed = false;
+        foreach ($log as $r) {
+            if (!is_array($r)) { continue; }
+            foreach (array(array('status', 'cache'), array('verification_status', 'verification_cache')) as $fields) {
+                if ((int) ($r[$fields[0]] ?? 0) !== 200) { continue; }
+                $observed = true;
+                if (preg_match('/(?:^|[,\s])(hit|miss)(?:[,\s]|$)/i', (string) ($r[$fields[1]] ?? ''))) { return 'Detected in saved results'; }
+            }
+        }
+        return $observed ? 'Not detected in saved responses' : 'Not yet verified';
+    }
+    private static function system_information($settings) {
+        $issue = self::dependency_issue();
+        $evidence = self::cache_evidence();
+        if (!$issue && $evidence === 'Not detected in saved responses') {
+            echo '<div class="notice notice-warning inline"><p><strong>LiteCrawler:</strong> No LiteSpeed HIT/MISS headers were found in saved successful responses. Check page caching, exclusions and proxy headers. Crawling is not paused on this evidence alone.</p></div>';
+        }
+        $rows = array(
+            'LiteSpeed Cache plugin' => defined('LSCWP_V') ? 'Active ('.LSCWP_V.')' : 'Inactive or missing',
+            'Web server' => (string) ($_SERVER['SERVER_SOFTWARE'] ?? 'Unknown'),
+            'LiteSpeed server type' => defined('LITESPEED_SERVER_TYPE') ? (string) LITESPEED_SERVER_TYPE : 'Unknown',
+            'LiteSpeed page cache' => $issue ? 'Unavailable according to runtime checks' : $evidence,
+            'PHP version' => PHP_VERSION,
+            'Crawler availability' => $issue ? 'Paused' : (empty($settings['enabled']) ? 'Manual only (automatic warming off)' : 'Ready'),
+        );
+        echo '<h2>System Information</h2><table class="widefat striped" style="max-width:760px"><tbody>';
+        foreach ($rows as $label => $value) { echo '<tr><th scope="row">'.esc_html($label).'</th><td>'.esc_html($value).'</td></tr>'; }
+        echo '</tbody></table>';
     }
     public static function defaults() {
         return array('enabled' => 0, 'rewarm_on_purge' => 0,
@@ -164,6 +219,7 @@ final class LiteCrawler {
     public static function purge_and_warm() {
         if (!current_user_can('manage_options')) { wp_die('Not allowed'); }
         check_admin_referer('litecrawler_purge_warm');
+        if (self::dependency_issue()) { self::redirect('dependency_paused'); }
         $s = self::settings();
         if (empty($s['enabled'])) { self::redirect('purge_disabled'); }
         if (get_option(self::REWARM_PENDING, false)) { self::redirect('purge_pending'); }
@@ -340,6 +396,7 @@ final class LiteCrawler {
      * MISSes are warmed by the same request. No automatic second GET is made.
      */
     public static function tick($forced = false) {
+        if (self::dependency_issue()) { return; }
         $s = self::settings();
         if (!$forced && !$s['enabled']) { return; }
         if (get_transient(self::LOCK)) { return; }
@@ -662,6 +719,7 @@ final class LiteCrawler {
     public static function run_now() {
         if (!current_user_can('manage_options')) { wp_die('Not allowed'); }
         check_admin_referer('litecrawler_run');
+        if (self::dependency_issue()) { self::redirect('dependency_paused'); }
         self::tick(true);
         self::redirect('run');
     }
@@ -679,6 +737,7 @@ final class LiteCrawler {
         if (!current_user_can('manage_options')) { wp_die('Not allowed'); }
         $key = isset($_POST['entry']) ? absint($_POST['entry']) : -1;
         check_admin_referer('litecrawler_recheck_'.$key);
+        if (self::dependency_issue()) { self::redirect('dependency_paused'); }
         $record_id = isset($_POST['record_id']) ? sanitize_key(wp_unslash($_POST['record_id'])) : '';
         $view = isset($_POST['lc_view']) ? sanitize_key(wp_unslash($_POST['lc_view'])) : 'all';
         $page = isset($_POST['lc_page']) ? max(1, absint($_POST['lc_page'])) : 1;
@@ -859,6 +918,7 @@ final class LiteCrawler {
         echo '<div class="wrap"><h1>LiteCrawler <span style="font-size:.6em;font-weight:400;color:#646970;margin-left:6px">v'.esc_html($version).'</span></h1>';
         if (isset($_GET['litecrawler_msg'])) {
             $messages = array(
+                'dependency_paused' => 'Crawling Paused: Check LiteSpeed Cache Requirements',
                 'saved' => 'Settings Saved', 'run' => 'Batch Run Completed', 'reset' => 'Queue Reset',
                 'invalid' => 'Invalid Sitemap URL', 'rechecked' => 'URL Check Completed',
                 'not_found' => 'URL Not Available For Check', 'busy' => 'LiteCrawler Is Already Running',
@@ -870,6 +930,7 @@ final class LiteCrawler {
             $code = sanitize_key(wp_unslash($_GET['litecrawler_msg']));
             if (isset($messages[$code])) { echo '<div class="notice notice-info is-dismissible"><p>'.esc_html($messages[$code]).'</p></div>'; }
         }
+        self::system_information($s);
         echo '<h2>Batch Settings</h2>';
         echo '<p>Warms public sitemap URLs using anonymous requests. Start with a small batch on shared hosting.</p>';
         echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';

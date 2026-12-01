@@ -2,7 +2,7 @@
 Tags: cache, litespeed, preload, sitemap, crawler
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 0.1.31
+Stable tag: 0.1.32
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -45,6 +45,12 @@ Warms public pages listed in XML sitemaps using low-volume HTTP GET requests.
 - A HIT can vary by device, cookies, CDN, or cache purge state. CheckCache describes the observed response at the time of checking, not a permanent promise that the URL stays cached.
 
 == Changelog ==
+
+= 0.1.32 =
+* Add native administrator notices for missing or unavailable LiteSpeed Cache.
+* Pause scheduled and manual warming, URL checks and purge-and-warm when runtime dependency checks fail; resume when restored without clearing settings or queues.
+* Add System Information and warn when saved successful responses contain no LiteSpeed HIT/MISS headers. Missing headers alone do not pause crawling.
+* No additional HTTP requests for dependency diagnostics.
 
 = 0.1.31 =
 * Rename plugin directory, main file, admin slug, class, options and cron hooks to LiteCrawler.
