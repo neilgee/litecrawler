@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteCrawler
  * Description: Lightweight XML sitemap cache warmer for WordPress, including LiteSpeed Cache sites without server-side crawler access.
- * Version: 0.1.35
+ * Version: 0.1.36
  * Update URI: https://updates.wpbeaches.com/litecrawler
  * Requires at least: 5.8
  * Requires PHP: 7.4
@@ -1190,7 +1190,7 @@ register_deactivation_hook(__FILE__, array('LiteCrawler', 'deactivate'));
  * No credentials, background auto-installation or site data sent.
  */
 final class LiteCrawler_Updates {
-    const VERSION = '0.1.35';
+    const VERSION = '0.1.36';
     const SLUG = 'litecrawler';
     const REPO = 'https://github.com/neilgee/litecrawler';
     const CACHE = 'litecrawler_github_release_v1';
