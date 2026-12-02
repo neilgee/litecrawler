@@ -1,0 +1,46 @@
+name: Package and publish plugin
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'litecrawler.php'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          php -l litecrawler.php
+          version=$(sed -nE 's/^[[:space:]]*\*[[:space:]]*Version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p' litecrawler.php)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/package/litecrawler"
+          cp litecrawler.php readme.txt README.md "$RUNNER_TEMP/package/litecrawler/"
+          cd "$RUNNER_TEMP/package"
+          zip -r "$RUNNER_TEMP/litecrawler.zip" litecrawler
+          unzip -t "$RUNNER_TEMP/litecrawler.zip"
+      - name: Publish new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.package.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving it unchanged."
+            exit 0
+          fi
+          gh release create "$TAG" "$RUNNER_TEMP/litecrawler.zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
