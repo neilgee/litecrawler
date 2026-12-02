@@ -2,7 +2,7 @@
 Tags: cache, litespeed, preload, sitemap, crawler
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 0.1.35
+Stable tag: 0.1.36
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -45,6 +45,9 @@ Warms public pages listed in XML sitemaps using low-volume HTTP GET requests.
 - A HIT can vary by device, cookies, CDN, or cache purge state. CheckCache describes the observed response at the time of checking, not a permanent promise that the URL stays cached.
 
 == Changelog ==
+= 0.1.36 =
+* Maintenance release to verify native WordPress upgrade installation. No changes to core plugin functionality.
+
 = 0.1.35 =
 * Add native WordPress update checks for official GitHub releases, cached for 12 hours.
 * Validate stable release tags and exact version-specific ZIP URLs; cache failed requests briefly.
