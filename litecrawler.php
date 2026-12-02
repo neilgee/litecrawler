@@ -2,7 +2,7 @@
 /**
  * Plugin Name: LiteCrawler
  * Description: Lightweight XML sitemap cache warmer for WordPress, including LiteSpeed Cache sites without server-side crawler access.
- * Version: 0.1.32
+ * Version: 0.1.34
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Neil Gowran
@@ -18,7 +18,9 @@ final class LiteCrawler {
     const OPT = 'litecrawler_settings';
     const STATE = 'litecrawler_state';
     const HOOK = 'litecrawler_tick';
-    const LOCK = 'litecrawler_lock';
+    const LOCK = 'litecrawler_lock'; // Legacy transient cleanup on deactivation.
+    const MAX_PAGE_BYTES = 16777216; // 16 MiB HTML safety limit.
+    private static $lock_name = '';
     const INTERVAL = 300;
     const LOG = 'litecrawler_request_log';
     const MAX_LOG = 3000;
@@ -77,7 +79,7 @@ final class LiteCrawler {
         if (!current_user_can('manage_options')) { return; }
         $issue = self::dependency_issue();
         if (!$issue) { return; }
-        echo '<div class="notice notice-error"><p><strong>LiteCrawler:</strong> '.esc_html(self::dependency_message($issue)).' <a href="'.esc_url(admin_url('options-general.php?page=litecrawler')).'">Settings</a></p></div>';
+        echo '<div class="notice notice-error"><p><strong>LiteCrawler:</strong> '.esc_html(self::dependency_message($issue)).'</p></div>';
     }
     /** Existing crawl responses provide evidence without extra HTTP requests. */
     private static function cache_evidence() {
@@ -101,7 +103,8 @@ final class LiteCrawler {
         }
         $rows = array(
             'LiteSpeed Cache plugin' => defined('LSCWP_V') ? 'Active ('.LSCWP_V.')' : 'Inactive or missing',
-            'Web server' => (string) ($_SERVER['SERVER_SOFTWARE'] ?? 'Unknown'),
+            'Web server' => isset($_SERVER['SERVER_SOFTWARE']) && is_string($_SERVER['SERVER_SOFTWARE'])
+                ? sanitize_text_field(wp_unslash($_SERVER['SERVER_SOFTWARE'])) : 'Unknown',
             'LiteSpeed server type' => defined('LITESPEED_SERVER_TYPE') ? (string) LITESPEED_SERVER_TYPE : 'Unknown',
             'LiteSpeed page cache' => $issue ? 'Unavailable according to runtime checks' : $evidence,
             'PHP version' => PHP_VERSION,
@@ -134,6 +137,26 @@ final class LiteCrawler {
         delete_option(self::REWARM_PENDING);
         delete_option(self::TARGETS);
     }
+    /** Serialize workers and manual mutations using a connection-scoped database lock. */
+    private static function acquire_lock() {
+        global $wpdb;
+        if (self::$lock_name !== '') { return false; }
+        $name = hash('sha256', DB_NAME . '|' . $wpdb->options . '|litecrawler');
+        // MySQL/MariaDB advisory locks are atomic and released on disconnect.
+        // Fail closed if the hosting database does not support the lock.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A live advisory lock cannot be cached.
+        if ((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $name)) !== '1') { return false; }
+        self::$lock_name = $name;
+        return true;
+    }
+    private static function release_lock() {
+        global $wpdb;
+        if (self::$lock_name === '') { return; }
+        $name = self::$lock_name;
+        self::$lock_name = '';
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Release the live connection lock.
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $name));
+    }
     public static function maybe_schedule() {
         if (!wp_next_scheduled(self::HOOK)) { self::activate(); }
     }
@@ -156,8 +179,11 @@ final class LiteCrawler {
         // for cron to rebuild the sitemap and make any network requests.
         // When a crawl is already running, defer the storage reset to cron to
         // avoid racing with the in-flight batch's final state/log writes.
-        if (!get_transient(self::LOCK)) {
+        if (self::$manual_purge && self::$lock_name !== '') {
             self::clear_for_queued_rewarm();
+        } elseif (self::acquire_lock()) {
+            try { self::clear_for_queued_rewarm(); }
+            finally { self::release_lock(); }
         }
     }
     /** Retain the URL count for display but reset progress and old results. */
@@ -225,18 +251,19 @@ final class LiteCrawler {
         if (get_option(self::REWARM_PENDING, false)) { self::redirect('purge_pending'); }
         // Do not purge while a batch is writing results. The manual button
         // will immediately clear the queue and log after LiteSpeed notifies us.
-        if (get_transient(self::LOCK)) { self::redirect('busy'); }
         // Current LSCWP exposes a public page-cache-only purge method (v7.7+),
         // but does not register a litespeed_purge_all_lscache action. Do not
         // fall back to litespeed_purge_all, which also flushes other caches.
         if (!is_callable(array('\LiteSpeed\Purge', 'purge_all_lscache'))) {
             self::redirect('purge_unavailable');
         }
+        if (!self::acquire_lock()) { self::redirect('busy'); }
         self::$manual_purge = true;
         try {
             \LiteSpeed\Purge::purge_all_lscache('LiteCrawler Purge & Warm Cache');
         } finally {
             self::$manual_purge = false;
+            self::release_lock();
         }
         // A hook's existence doesn't guarantee the purge completed. Require
         // LiteSpeed's post-purge callback before claiming warming was queued.
@@ -275,27 +302,43 @@ final class LiteCrawler {
         return wp_parse_args((array) get_option(self::STATE, array()), self::initial_state());
     }
     private static function allowed_url($url, $allow_query = false) {
-        if (!is_string($url) || strlen($url) > 2048) { return false; }
+        if (!is_string($url) || strlen($url) > 2048 || preg_match('/[\x00-\x20\x7f]/', $url) || strpos($url, '\\') !== false) { return false; }
         $p = wp_parse_url($url);
         $home = wp_parse_url(home_url('/'));
         if (!is_array($p) || !is_array($home) || empty($p['host']) || empty($home['host'])) { return false; }
-        if (!in_array(strtolower($p['scheme'] ?? ''), array('https', 'http'), true)) { return false; }
+        $scheme = strtolower($p['scheme'] ?? '');
+        if (!in_array($scheme, array('https', 'http'), true) || $scheme !== strtolower($home['scheme'] ?? '')) { return false; }
         if (strcasecmp($p['host'], $home['host']) !== 0) { return false; }
         if (isset($p['user']) || isset($p['pass']) || isset($p['fragment'])) { return false; }
-        if (isset($p['port']) && !in_array((int) $p['port'], array(80, 443), true)) { return false; }
-        if (!$allow_query && !empty($p['query'])) { return false; }
+        $port = (int) ($p['port'] ?? ($scheme === 'https' ? 443 : 80));
+        $home_port = (int) ($home['port'] ?? ($scheme === 'https' ? 443 : 80));
+        if ($port !== $home_port || !in_array($port, array(80, 443), true)) { return false; }
+        if (!$allow_query && isset($p['query']) && $p['query'] !== '') { return false; }
+        $path = (string) ($p['path'] ?? '/');
+        // Reject ambiguous encodings and paths that can normalize to excluded endpoints.
+        $decoded = rawurldecode($path);
+        if (preg_match('~[\x00-\x1f\x7f]|(?:^|/)\.{1,2}(?:/|$)~', $decoded) ||
+            strpos($decoded, '\\') !== false || preg_match('/%(?:2f|5c|25|3f|23)/i', $path)) { return false; }
         return true;
     }
     private static function excluded($url) {
-        $path = strtolower((string) wp_parse_url($url, PHP_URL_PATH));
-        return (bool) preg_match('~(?:^|/)(wp-admin|wp-login\.php|wp-json|xmlrpc\.php|cart|checkout|my-account|account|login|logout|register|order-pay|order-received)(?:/|$)~i', $path);
+        $path = strtolower(rawurldecode((string) wp_parse_url($url, PHP_URL_PATH)));
+        return (bool) preg_match('~(?:^|/)(wp-admin|wp-login\.php|wp-json|xmlrpc\.php|wp-cron\.php|wp-signup\.php|wp-activate\.php|wp-comments-post\.php|cart|checkout|my-account|account|login|logout|register|order-pay|order-received)(?:/|$)~i', $path);
     }
     private static function fetch_xml($url) {
-        if (!self::allowed_url($url, true)) { return new WP_Error('unsafe_url', 'Sitemap URL is outside this site.'); }
-        $res = wp_remote_get($url, array('timeout' => 12, 'redirection' => 0, 'limit_response_size' => 2097152, 'user-agent' => 'LiteCrawler/0.1.1 (+'.home_url('/').')', 'headers' => array('Accept' => 'application/xml,text/xml;q=0.9,*/*;q=0.5')));
+        if (!self::allowed_url($url, true) || self::excluded($url)) { return new WP_Error('unsafe_url', 'Sitemap URL is outside the allowed site or path.'); }
+        $res = wp_safe_remote_get($url, array('timeout' => 12, 'redirection' => 0, 'limit_response_size' => 2097152, 'user-agent' => 'LiteCrawler/0.1.1 (+'.home_url('/').')', 'headers' => array('Accept' => 'application/xml,text/xml;q=0.9,*/*;q=0.5')));
         if (is_wp_error($res)) { return $res; }
         if (wp_remote_retrieve_response_code($res) !== 200) { return new WP_Error('http', 'Sitemap returned HTTP '.wp_remote_retrieve_response_code($res)); }
         $body = wp_remote_retrieve_body($res);
+        // Standard WordPress sitemaps are UTF-8 XML and need no DTD or entities.
+        if (strlen($body) >= 2097152) { return new WP_Error('xml', 'Sitemap reached its 2 MiB safety limit.'); }
+        $unsupported_encoding = preg_match('/\A(?:\xEF\xBB\xBF)?<\?xml\s[^?]*\bencoding\s*=\s*([\'"])([^\'"]+)\1/i', $body, $encoding) &&
+            !in_array(strtoupper($encoding[2]), array('UTF-8', 'US-ASCII'), true);
+        if (strpos($body, "\0") !== false || preg_match('//u', $body) !== 1 ||
+            $unsupported_encoding || preg_match('/<!\s*(?:DOCTYPE|ENTITY)\b/i', $body)) {
+            return new WP_Error('xml', 'Sitemap exceeded its safety limit or contains unsupported XML declarations.');
+        }
         if (!function_exists('simplexml_load_string')) { return new WP_Error('xml', 'PHP SimpleXML extension is missing.'); }
         $previous = libxml_use_internal_errors(true);
         $xml = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NONET);
@@ -323,7 +366,7 @@ final class LiteCrawler {
             if ($root_name === 'sitemapindex') {
                 foreach ($xml->sitemap as $node) {
                     $url = trim((string) $node->loc);
-                    if (self::allowed_url($url, true) && !isset($seen[$url]) && count($pending) < $max_indexes) { $pending[] = $url; }
+                    if (self::allowed_url($url, true) && !self::excluded($url) && !isset($seen[$url]) && count($pending) < $max_indexes) { $pending[] = $url; }
                 }
             } elseif ($root_name === 'urlset') {
                 foreach ($xml->url as $node) {
@@ -335,27 +378,45 @@ final class LiteCrawler {
         }
         return array_values($urls);
     }
-    /** Fetch the complete anonymous HTML response before checking its cache header. */
+    /** Keep remote diagnostic values bounded and handle repeated HTTP headers. */
+    private static function response_header($response, $name, $limit = 1024) {
+        $value = wp_remote_retrieve_header($response, $name);
+        if (is_array($value)) { $value = implode(', ', array_filter($value, 'is_string')); }
+        return substr(trim((string) $value), 0, $limit);
+    }
+    /** Fetch anonymous HTML, subject to a generous safety limit, before classifying the response. */
     private static function request_page($url) {
-        $record = array('status' => 0, 'result' => 'other', 'cache' => '', 'error' => '', 'location' => '');
+        $record = array('status' => 0, 'result' => 'other', 'cache' => '', 'cache_control' => '', 'error' => '', 'location' => '');
+        if (!self::allowed_url($url) || self::excluded($url)) {
+            $record['error'] = 'URL rejected by same-site safety checks.';
+            return $record;
+        }
         // Keep this UA stable between releases so the cache does not gain a new
         // User-Agent variant solely because LiteCrawler was updated.
-        $response = wp_remote_get($url, array(
+        $response = wp_safe_remote_get($url, array(
             'timeout' => 12,
+            'limit_response_size' => self::MAX_PAGE_BYTES,
             'redirection' => 0,
             'user-agent' => 'LiteCrawler',
             'headers' => array('Accept' => 'text/html'),
             'cookies' => array(),
         ));
         if (is_wp_error($response)) {
-            $record['error'] = $response->get_error_message();
+            $record['error'] = substr($response->get_error_message(), 0, 1024);
             return $record;
         }
         $record['status'] = (int) wp_remote_retrieve_response_code($response);
-        $record['cache'] = trim((string) wp_remote_retrieve_header($response, 'x-litespeed-cache'));
-        $record['location'] = trim((string) wp_remote_retrieve_header($response, 'location'));
+        $record['cache'] = self::response_header($response, 'x-litespeed-cache');
+        $record['cache_control'] = self::response_header($response, 'x-litespeed-cache-control');
+        $record['location'] = self::response_header($response, 'location', 2048);
+        // A capped response is not proof that the cache was successfully warmed.
+        if (strlen(wp_remote_retrieve_body($response)) >= self::MAX_PAGE_BYTES) {
+            $record['error'] = 'HTML response reached the 16 MiB safety limit.';
+            return $record;
+        }
         if ($record['status'] === 200) {
             if (preg_match('/(?:^|[,\s])hit(?:[,\s]|$)/i', $record['cache'])) { $record['result'] = 'hit'; }
+            elseif (preg_match('/(?:^|[,\s])no-cache(?:[,\s]|$)/i', $record['cache_control'])) { $record['result'] = 'bypass'; }
             elseif (preg_match('/(?:^|[,\s])miss(?:[,\s]|$)/i', $record['cache'])) { $record['result'] = 'miss'; }
         }
         // Do not return the response body: WordPress has fully downloaded it,
@@ -367,6 +428,7 @@ final class LiteCrawler {
         $record['verified_at'] = time();
         $record['verification_status'] = (int) $response['status'];
         $record['verification_cache'] = (string) $response['cache'];
+        $record['verification_cache_control'] = (string) ($response['cache_control'] ?? '');
         $record['verification_error'] = (string) $response['error'];
         $record['verification_location'] = (string) $response['location'];
         if ($record['verification_error'] !== '') { $record['verification'] = 'error'; }
@@ -399,8 +461,7 @@ final class LiteCrawler {
         if (self::dependency_issue()) { return; }
         $s = self::settings();
         if (!$forced && !$s['enabled']) { return; }
-        if (get_transient(self::LOCK)) { return; }
-        set_transient(self::LOCK, 1, 450);
+        if (!self::acquire_lock()) { return false; }
         try {
             $state = self::state();
             $now = time();
@@ -421,7 +482,7 @@ final class LiteCrawler {
                 $state['last_sitemap_attempt'] = $now;
                 $urls = self::collect(self::sitemap_url($s['sitemap']));
                 if (is_wp_error($urls)) {
-                    $state['last_error'] = $urls->get_error_message();
+                    $state['last_error'] = substr($urls->get_error_message(), 0, 1024);
                     $state['last_result'] = 'Sitemap refresh failed';
                     $state['last_run'] = $now;
                     update_option(self::STATE, $state, false);
@@ -465,7 +526,7 @@ final class LiteCrawler {
                     $state['last_sitemap_attempt'] = $now;
                     $urls = self::collect(self::sitemap_url($s['sitemap']));
                     if (is_wp_error($urls)) {
-                        $state['last_error'] = $urls->get_error_message();
+                        $state['last_error'] = substr($urls->get_error_message(), 0, 1024);
                     } else {
                         $added = array_values(array_diff($urls, $state['urls']));
                         $state['urls'] = $urls;
@@ -595,7 +656,7 @@ final class LiteCrawler {
             if (empty($state['last_error']) || !$maintenance) { $state['last_error'] = ''; }
             update_option(self::STATE, $state, false);
         } finally {
-            delete_transient(self::LOCK);
+            self::release_lock();
         }
     }
     public static function plugin_action_links($links) {
@@ -702,34 +763,40 @@ final class LiteCrawler {
             'delay' => max(0, min(10, absint($_POST['delay'] ?? 2))),
             'refresh_hours' => max(6, min(168, absint($_POST['refresh_hours'] ?? 24)))
         );
-        update_option(self::OPT, $new, false);
-        if (!$new['enabled'] || !$new['maintenance']) { delete_option(self::TARGETS); }
-        if (!$new['enabled']) { delete_option(self::REWARM_PENDING); }
-        // Opting in on a previously completed crawl starts a first scan on
-        // the next worker tick, without re-running the initial full crawl.
-        if ($new['maintenance'] && !$old['maintenance']) {
-            $state = self::state();
-            $state['maintenance_started'] = 0;
-            $state['maintenance_cursor'] = 0;
-            update_option(self::STATE, $state, false);
-        }
-        if ($new['sitemap'] !== $old['sitemap']) { delete_option(self::STATE); }
+        if (!self::acquire_lock()) { self::redirect('busy'); }
+        try {
+            update_option(self::OPT, $new, false);
+            if (!$new['enabled'] || !$new['maintenance']) { delete_option(self::TARGETS); }
+            if (!$new['enabled']) { delete_option(self::REWARM_PENDING); }
+            // Opting in on a previously completed crawl starts a first scan on
+            // the next worker tick, without re-running the initial full crawl.
+            if ($new['maintenance'] && !$old['maintenance']) {
+                $state = self::state();
+                $state['maintenance_started'] = 0;
+                $state['maintenance_cursor'] = 0;
+                update_option(self::STATE, $state, false);
+            }
+            if ($new['sitemap'] !== $old['sitemap']) { delete_option(self::STATE); }
+        } finally { self::release_lock(); }
         self::redirect('saved');
     }
     public static function run_now() {
         if (!current_user_can('manage_options')) { wp_die('Not allowed'); }
         check_admin_referer('litecrawler_run');
         if (self::dependency_issue()) { self::redirect('dependency_paused'); }
-        self::tick(true);
+        if (self::tick(true) === false) { self::redirect('busy'); }
         self::redirect('run');
     }
     public static function reset() {
         if (!current_user_can('manage_options')) { wp_die('Not allowed'); }
         check_admin_referer('litecrawler_reset');
-        delete_option(self::STATE);
-        delete_option(self::LOG);
-        delete_option(self::REWARM_PENDING);
-        delete_option(self::TARGETS);
+        if (!self::acquire_lock()) { self::redirect('busy'); }
+        try {
+            delete_option(self::STATE);
+            delete_option(self::LOG);
+            delete_option(self::REWARM_PENDING);
+            delete_option(self::TARGETS);
+        } finally { self::release_lock(); }
         self::redirect('reset');
     }
     /** Check or retry one saved URL, without affecting the crawl queue. */
@@ -743,8 +810,7 @@ final class LiteCrawler {
         $page = isset($_POST['lc_page']) ? max(1, absint($_POST['lc_page'])) : 1;
         $search = isset($_POST['lc_search']) && is_string($_POST['lc_search'])
             ? substr(trim(sanitize_text_field(wp_unslash($_POST['lc_search']))), 0, 255) : '';
-        if (get_transient(self::LOCK)) { self::redirect('busy'); }
-        set_transient(self::LOCK, 1, 450);
+        if (!self::acquire_lock()) { self::redirect('busy'); }
         $message = 'rechecked';
         try {
             $log = (array) get_option(self::LOG, array());
@@ -758,11 +824,11 @@ final class LiteCrawler {
                     $message = 'not_found';
                 } else {
                     self::attach_verification($log[$key], self::request_page($url));
-                    update_option(self::LOG, $log, false);
+                    update_option(self::LOG, self::bound_request_log($log), false);
                 }
             }
         } finally {
-            delete_transient(self::LOCK);
+            self::release_lock();
         }
         self::redirect($message, $view, $page, $search);
     }
@@ -776,7 +842,7 @@ final class LiteCrawler {
         header('Content-Disposition: attachment; filename="litecrawler-results-'.gmdate('Y-m-d').'.csv"');
         $stream = fopen('php://output', 'w');
         if (!$stream) { exit; }
-        fputcsv($stream, array('Time (UTC)', 'URL', 'HTTP status', 'Result', 'X-LiteSpeed-Cache', 'Request error', 'Redirect location', 'Verified (UTC)', 'Verification HTTP', 'Verification result', 'Verification X-LiteSpeed-Cache', 'Verification error', 'Verification redirect location'));
+        fputcsv($stream, array('Time (UTC)', 'URL', 'HTTP status', 'Result', 'X-LiteSpeed-Cache', 'Request error', 'Redirect location', 'Verified (UTC)', 'Verification HTTP', 'Verification result', 'Verification X-LiteSpeed-Cache', 'Verification error', 'Verification redirect location', 'X-LiteSpeed-Cache-Control', 'Verification X-LiteSpeed-Cache-Control'), ',', '"', '');
         foreach ($log as $r) {
             // Protect spreadsheet applications against formula injection in URL/error fields.
             $row = array(
@@ -792,14 +858,17 @@ final class LiteCrawler {
                 (string) ($r['verification'] ?? ''),
                 (string) ($r['verification_cache'] ?? ''),
                 (string) ($r['verification_error'] ?? ''),
-                (string) ($r['verification_location'] ?? '')
+                (string) ($r['verification_location'] ?? ''),
+                (string) ($r['cache_control'] ?? ''),
+                (string) ($r['verification_cache_control'] ?? '')
             );
             foreach ($row as &$value) {
-                if (preg_match('/^[\x00-\x20]*[=+@-]/', $value)) { $value = "'".$value; }
+                if (preg_match('/^(?:(?:[\x00-\x20]|\xEF\xBB\xBF)*[=+@-]|[\t\r\n])/', $value)) { $value = "'".$value; }
             }
             unset($value);
-            fputcsv($stream, $row);
+            fputcsv($stream, $row, ',', '"', '');
         }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing php://output, not a filesystem file.
         fclose($stream);
         exit;
     }
@@ -812,6 +881,9 @@ final class LiteCrawler {
                 ($r['verification'] ?? '') === 'hit');
     }
     private static function is_not_cached($r) {
+        $verified = !empty($r['verified_at']);
+        if ((int) ($r[$verified ? 'verification_status' : 'status'] ?? 0) === 200 &&
+            ($r[$verified ? 'verification' : 'result'] ?? '') === 'bypass') { return true; }
         return (int) ($r['status'] ?? 0) === 200 && ($r['result'] ?? '') === 'miss' &&
             !empty($r['verified_at']) && (int) ($r['verification_status'] ?? 0) === 200 &&
             ($r['verification'] ?? '') === 'miss';
@@ -837,7 +909,7 @@ final class LiteCrawler {
         } else {
             $status = (int) ($r['status'] ?? 0);
             if (self::is_redirect($status)) { return 'redirects'; }
-            if ($status !== 200) { return 'errors'; }
+            if ($status !== 200 || !empty($r['error'])) { return 'errors'; }
         }
         if (self::is_cached($r)) { return 'cached'; }
         if (self::is_not_cached($r)) { return 'not_cached'; }
@@ -860,7 +932,7 @@ final class LiteCrawler {
                 $label = !empty($r['verified_at']) ? 'Verification Redirect' : 'Redirect';
                 $color = '#646970';
             } elseif ($category === 'errors') {
-                $label = $status === 200 ? 'Crawled · Verification Error' : ($code > 0 ? 'HTTP Error' : 'Request Error');
+                $label = !empty($r['verified_at']) && $status === 200 ? 'Crawled · Verification Error' : (!empty($r['error']) ? 'Request Error' : ($code > 0 ? 'HTTP Error' : 'Request Error'));
                 $color = '#b32d2e';
             } elseif ($category === 'cached') {
                 $label = 'Crawled → Cached'; $color = '#008a20';
@@ -871,12 +943,14 @@ final class LiteCrawler {
             }
             $details = array();
             if (!empty($r['cache'])) { $details[] = 'First cache header: '.$r['cache']; }
+            if (!empty($r['cache_control'])) { $details[] = 'First cache control: '.$r['cache_control']; }
             if (!empty($r['error'])) { $details[] = 'First error: '.$r['error']; }
             if (!empty($r['location'])) { $details[] = 'Redirect to: '.$r['location']; }
             if (!empty($r['verified_at'])) {
                 $details[] = 'Checked: '.wp_date('Y-m-d H:i:s T', (int) $r['verified_at']);
                 $details[] = 'Latest HTTP: '.(int) ($r['verification_status'] ?? 0);
                 if (!empty($r['verification_cache'])) { $details[] = 'Latest cache header: '.$r['verification_cache']; }
+                if (!empty($r['verification_cache_control'])) { $details[] = 'Latest cache control: '.$r['verification_cache_control']; }
                 if (!empty($r['verification_location'])) { $details[] = 'Latest redirect to: '.$r['verification_location']; }
                 if (!empty($r['verification_error'])) { $details[] = 'Latest error: '.$r['verification_error']; }
             }
@@ -901,6 +975,7 @@ final class LiteCrawler {
         }
         echo '</tbody></table>';
     }
+    // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Administrator-only read-only display filters; mutations use separate nonce-protected handlers.
     public static function page() {
         if (!current_user_can('manage_options')) { return; }
         $s = self::settings(); $st = self::state();
@@ -916,12 +991,14 @@ final class LiteCrawler {
         $plugin_data = get_file_data(__FILE__, array('version' => 'Version'));
         $version = isset($plugin_data['version']) ? $plugin_data['version'] : '';
         echo '<div class="wrap"><h1>LiteCrawler <span style="font-size:.6em;font-weight:400;color:#646970;margin-left:6px">v'.esc_html($version).'</span></h1>';
-        if (isset($_GET['litecrawler_msg'])) {
+        // Read-only display parameters do not modify stored state.
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        if (isset($_GET['litecrawler_msg']) && is_string($_GET['litecrawler_msg'])) {
             $messages = array(
                 'dependency_paused' => 'Crawling Paused: Check LiteSpeed Cache Requirements',
                 'saved' => 'Settings Saved', 'run' => 'Batch Run Completed', 'reset' => 'Queue Reset',
                 'invalid' => 'Invalid Sitemap URL', 'rechecked' => 'URL Check Completed',
-                'not_found' => 'URL Not Available For Check', 'busy' => 'LiteCrawler Is Already Running',
+                'not_found' => 'URL Not Available For Check', 'busy' => 'LiteCrawler Is Already Running Or The Database Lock Is Unavailable',
                 'purge_queued' => 'LiteSpeed Page Cache Purge Requested; Rewarming Queued For The Next Cron Run',
                 'purge_pending' => 'A Full-Purge Rewarm Is Already Queued',
                 'purge_disabled' => 'Enable Automatic Warming Before Using Purge & Warm Cache',
@@ -1096,10 +1173,11 @@ final class LiteCrawler {
         echo '<p style="margin:0 0 1em">An initial MISS does not mean warming failed; use CheckCache to check a URL.</p>';
         echo '<p style="margin:0">Detailed headers and errors remain in the CSV.</p>';
         echo '</div>';
-        echo '<p class="description" style="max-width:1200px;margin-top:20px">Cache Unknown means no recognised LiteSpeed cache header was returned. This may be normal for pages excluded in LiteSpeed Cache; it does not by itself indicate an HTTP error.</p>';
+        echo '<p class="description" style="max-width:1200px;margin-top:20px">Not Cached includes an explicit LiteSpeed no-cache response. Cache Unknown means no recognised cache status or bypass header was returned. Neither by itself indicates an HTTP error.</p>';
         echo '</section></div>';
     }
 
+    // phpcs:enable WordPress.Security.NonceVerification.Recommended
 }
 
 LiteCrawler::init();

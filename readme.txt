@@ -2,7 +2,7 @@
 Tags: cache, litespeed, preload, sitemap, crawler
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 0.1.32
+Stable tag: 0.1.34
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -45,6 +45,17 @@ Warms public pages listed in XML sitemaps using low-volume HTTP GET requests.
 - A HIT can vary by device, cookies, CDN, or cache purge state. CheckCache describes the observed response at the time of checking, not a permanent promise that the URL stays cached.
 
 == Changelog ==
+
+= 0.1.34 =
+* Harden same-origin URL validation and use WordPress safe HTTP requests without redirects.
+* Reject sitemap DTD/entity declarations and oversized XML/HTML responses.
+* Serialize crawl and administrative writes using a MySQL/MariaDB advisory lock; fail closed if unavailable.
+* Recognize explicit LiteSpeed no-cache directives without adding extra requests. Record cache-control headers in CSV exports.
+* Bound remote diagnostic fields, harden CSV export and sanitize server information.
+* Preserve settings and existing crawl state. Test on staging before updating production.
+
+= 0.1.33 =
+* Remove the redundant Settings link from the dependency error notice.
 
 = 0.1.32 =
 * Add native administrator notices for missing or unavailable LiteSpeed Cache.
