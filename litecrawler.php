@@ -2,7 +2,8 @@
 /**
  * Plugin Name: LiteCrawler
  * Description: Lightweight XML sitemap cache warmer for WordPress, including LiteSpeed Cache sites without server-side crawler access.
- * Version: 0.1.34
+ * Version: 0.1.35
+ * Update URI: https://updates.wpbeaches.com/litecrawler
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Neil Gowran
@@ -1183,3 +1184,74 @@ final class LiteCrawler {
 LiteCrawler::init();
 register_activation_hook(__FILE__, array('LiteCrawler', 'activate'));
 register_deactivation_hook(__FILE__, array('LiteCrawler', 'deactivate'));
+
+/**
+ * Native WordPress update integration for the official public GitHub repository.
+ * No credentials, background auto-installation or site data sent.
+ */
+final class LiteCrawler_Updates {
+    const VERSION = '0.1.35';
+    const SLUG = 'litecrawler';
+    const REPO = 'https://github.com/neilgee/litecrawler';
+    const CACHE = 'litecrawler_github_release_v1';
+
+    public static function init() {
+        add_filter('update_plugins_updates.wpbeaches.com', array(__CLASS__, 'check'), 10, 4);
+    }
+
+    public static function check($update, $plugin_data, $plugin_file, $locales) {
+        if ($plugin_file !== plugin_basename(__FILE__)) { return $update; }
+        $installed = isset($plugin_data['Version']) ? (string) $plugin_data['Version'] : self::VERSION;
+        $release = self::release();
+        if (!$release || !version_compare($release['version'], $installed, '>')) { return false; }
+        return array(
+            'id' => self::REPO,
+            'slug' => self::SLUG,
+            'version' => $release['version'],
+            'url' => self::REPO . '/releases/tag/v' . $release['version'],
+            'package' => $release['package'],
+            'requires' => '5.8',
+            'requires_php' => '7.4',
+        );
+    }
+
+    private static function release() {
+        $cached = get_site_transient(self::CACHE);
+        if (is_array($cached)) { return $cached ?: false; }
+
+        $response = wp_safe_remote_get('https://api.github.com/repos/neilgee/litecrawler/releases/latest', array(
+            'timeout' => 5,
+            'redirection' => 0,
+            'sslverify' => true,
+            'limit_response_size' => 262144,
+            'user-agent' => 'litecrawler/' . self::VERSION,
+            'headers' => array('Accept' => 'application/vnd.github+json'),
+        ));
+        // Cache failures briefly, not for the full successful-check interval.
+        if (is_wp_error($response) || 200 !== wp_remote_retrieve_response_code($response)) {
+            set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+            return false;
+        }
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        if (!is_array($data) || !empty($data['draft']) || !empty($data['prerelease']) ||
+            !isset($data['tag_name']) || !is_string($data['tag_name']) ||
+            !preg_match('/^v([0-9]+\.[0-9]+\.[0-9]+)$/D', $data['tag_name'], $matches) ||
+            empty($data['assets']) || !is_array($data['assets'])) {
+            set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+            return false;
+        }
+        $package = self::REPO . '/releases/download/' . $data['tag_name'] . '/' . self::SLUG . '.zip';
+        foreach ($data['assets'] as $asset) {
+            if (is_array($asset) && ($asset['name'] ?? '') === self::SLUG . '.zip' &&
+                ($asset['state'] ?? '') === 'uploaded' &&
+                ($asset['browser_download_url'] ?? '') === $package) {
+                $result = array('version' => $matches[1], 'package' => $package);
+                set_site_transient(self::CACHE, $result, 12 * HOUR_IN_SECONDS);
+                return $result;
+            }
+        }
+        set_site_transient(self::CACHE, array(), 30 * MINUTE_IN_SECONDS);
+        return false;
+    }
+}
+LiteCrawler_Updates::init();
